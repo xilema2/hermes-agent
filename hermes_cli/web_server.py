@@ -17,6 +17,7 @@ import importlib.util
 import json
 import logging
 import os
+import re
 import secrets
 import stat
 import subprocess
@@ -103,13 +104,38 @@ _reveal_timestamps: List[float] = []
 _REVEAL_MAX_PER_WINDOW = 5
 _REVEAL_WINDOW_SECONDS = 30
 
+# Extra origins allowed to embed this dashboard / connect its chat WebSockets.
+# Comma-separated exact origins, e.g.
+#   HERMES_WS_ALLOWED_ORIGINS=https://app.example.com,https://search.example.com
+# Used by iframe-embedded chat instances reached through a reverse proxy: the
+# browser's Origin is the parent site, which the loopback-only guard would
+# otherwise reject. Empty (default) preserves the localhost-only behaviour.
+_EXTRA_ALLOWED_ORIGINS = frozenset(
+    o.strip().rstrip("/").lower()
+    for o in os.environ.get("HERMES_WS_ALLOWED_ORIGINS", "").split(",")
+    if o.strip()
+)
+
+
+def _origin_in_allowlist(origin: str) -> bool:
+    """True if ``origin`` is in the HERMES_WS_ALLOWED_ORIGINS allowlist."""
+    if not origin or not _EXTRA_ALLOWED_ORIGINS:
+        return False
+    return origin.strip().rstrip("/").lower() in _EXTRA_ALLOWED_ORIGINS
+
+
 # CORS: restrict to localhost origins only.  The web UI is intended to run
 # locally; binding to 0.0.0.0 with allow_origins=["*"] would let any website
-# read/modify config and secrets.
+# read/modify config and secrets.  HERMES_WS_ALLOWED_ORIGINS extends this for
+# trusted embedders (iframe hosts) without opening it to "*".
+_cors_origin_regex = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+if _EXTRA_ALLOWED_ORIGINS:
+    _extra_alt = "|".join(re.escape(o) for o in _EXTRA_ALLOWED_ORIGINS)
+    _cors_origin_regex = rf"(?:{_cors_origin_regex})|(?:^(?:{_extra_alt})$)"
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
+    allow_origin_regex=_cors_origin_regex,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -4648,6 +4674,12 @@ def _ws_host_origin_is_allowed(ws: "WebSocket") -> bool:
     if not origin:
         return True
 
+    # Trusted embedders (iframe hosts) listed in HERMES_WS_ALLOWED_ORIGINS may
+    # connect even though their Origin differs from the bound host. The Host
+    # check above still applies (anti-DNS-rebinding); this only widens Origin.
+    if _origin_in_allowlist(origin):
+        return True
+
     parsed = urllib.parse.urlparse(origin)
     if parsed.scheme not in {"http", "https"}:
         # Packaged Electron loads the desktop renderer over file://, so its
@@ -6113,7 +6145,10 @@ def start_server(
     import uvicorn
 
     global _DASHBOARD_EMBEDDED_CHAT_ENABLED
-    _DASHBOARD_EMBEDDED_CHAT_ENABLED = embedded_chat
+    # Env override lets deployments (e.g. iframe-embedded chat instances) enable
+    # the chat tab without changing the launch command.
+    _env_tui = os.environ.get("HERMES_DASHBOARD_TUI", "").strip().lower() in ("1", "true", "yes")
+    _DASHBOARD_EMBEDDED_CHAT_ENABLED = embedded_chat or _env_tui
 
     # Phase 0: stash the auth-gate flag on app.state so middleware / SPA-token
     # injection / WS-auth paths can branch on it consistently.  Phase 3.5
